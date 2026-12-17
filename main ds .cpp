@@ -1,11 +1,11 @@
 #include <algorithm>
-#include <array>
 #include <iostream>
 #include <stdexcept>
 
-// Compact core version: the same packet scheduling policy is implemented by
-// three manually built structures: linked list, AVL tree, and binary min-heap.
+// Version 2: same three custom schedulers, but packets are entered at runtime.
 // The scheduler key is (arrival time, priority, deadline, packet ID).
+
+constexpr int MAX_PACKETS = 100;
 
 struct Packet {
 	int id;
@@ -22,7 +22,7 @@ bool before(const Packet& a, const Packet& b) {
 	return a.id < b.id;
 }
 
-// 1) Sorted singly linked list: insert O(n), peek/pop minimum O(1).
+// 1) Sorted singly linked list: insert O(n), pop minimum O(1).
 class ListScheduler {
 	struct Node {
 		Packet packet;
@@ -66,7 +66,7 @@ public:
 	}
 };
 
-// 2) AVL tree: balanced BST; smallest packet is the leftmost node.
+// 2) AVL tree: balanced BST; the smallest packet is the leftmost node.
 class AvlScheduler {
 	struct Node {
 		Packet packet;
@@ -154,7 +154,7 @@ public:
 	}
 };
 
-// 3) Binary min-heap: manually allocated array; no STL priority_queue/vector.
+// 3) Binary min-heap stored in a manually allocated array.
 class HeapScheduler {
 	Packet* items_;
 	int size_ = 0;
@@ -167,7 +167,7 @@ class HeapScheduler {
 	}
 
 public:
-	explicit HeapScheduler(int capacity = 100000)
+	explicit HeapScheduler(int capacity = MAX_PACKETS)
 		: items_(new Packet[capacity]), capacity_(capacity) {}
 	~HeapScheduler() { delete[] items_; }
 	HeapScheduler(const HeapScheduler&) = delete;
@@ -204,28 +204,18 @@ public:
 	}
 };
 
-constexpr std::array<Packet, 5> sample_packets{ {
-	{101, 0, 2, 12, 4},
-	{102, 1, 0, 8, 3},
-	{103, 1, 1, 20, 2},
-	{104, 3, 0, 10, 2},
-	{105, 5, 2, 25, 3}
-} };
-
-// Insert the same packets and simulate them through any scheduler class.
 template <typename Scheduler>
-std::array<int, sample_packets.size()> run_demo(const char* name) {
+void run_demo(const char* name, const Packet packets[], int count, int order[]) {
 	Scheduler scheduler;
-	for (const Packet& p : sample_packets) scheduler.insert(p);
+	for (int i = 0; i < count; ++i) scheduler.insert(packets[i]);
 
-	std::array<int, sample_packets.size()> order{};
 	int clock_ms = 0;
 	int missed = 0;
 	int total_wait = 0;
 
 	std::cout << "\n" << name << "\n";
 	std::cout << "ID  arrival  priority  start  finish  wait  deadline  result\n";
-	for (std::size_t i = 0; i < order.size(); ++i) {
+	for (int i = 0; i < count; ++i) {
 		const Packet p = scheduler.pop_min();
 		order[i] = p.id;
 		const int start = std::max(clock_ms, p.arrival_ms);
@@ -240,19 +230,53 @@ std::array<int, sample_packets.size()> run_demo(const char* name) {
 		missed += late ? 1 : 0;
 	}
 	std::cout << "Missed deadlines: " << missed
-		<< " | Average wait: " << (static_cast<double>(total_wait) / order.size())
+		<< " | Average wait: " << (static_cast<double>(total_wait) / count)
 		<< " ms\n";
-	return order;
 }
 
 int main() {
-	const auto list_order = run_demo<ListScheduler>("Sorted linked list");
-	const auto avl_order = run_demo<AvlScheduler>("AVL tree");
-	const auto heap_order = run_demo<HeapScheduler>("Binary min-heap");
+	Packet packets[MAX_PACKETS];
+	int list_order[MAX_PACKETS]{};
+	int avl_order[MAX_PACKETS]{};
+	int heap_order[MAX_PACKETS]{};
 
-	if (list_order != avl_order || list_order != heap_order) {
-		std::cerr << "ERROR: schedulers produced different packet orders.\n";
+	int count = 0;
+	std::cout << "How many packets (1-" << MAX_PACKETS << ")? ";
+	if (!(std::cin >> count) || count < 1 || count > MAX_PACKETS) {
+		std::cerr << "Please enter a packet count from 1 to " << MAX_PACKETS << ".\n";
 		return 1;
+	}
+
+	std::cout << "For each packet, enter: ID arrival_ms priority deadline_ms transmission_ms\n";
+	for (int i = 0; i < count; ++i) {
+		std::cout << "Packet " << (i + 1) << ": ";
+		Packet& p = packets[i];
+		if (!(std::cin >> p.id >> p.arrival_ms >> p.priority >> p.deadline_ms >> p.transmission_ms)) {
+			std::cerr << "Invalid input. Enter five whole numbers for every packet.\n";
+			return 1;
+		}
+		if (p.arrival_ms < 0 || p.priority < 0 || p.priority > 7 ||
+			p.deadline_ms < p.arrival_ms || p.transmission_ms <= 0) {
+			std::cerr << "Invalid packet: arrival >= 0, priority 0-7, deadline >= arrival, transmission > 0.\n";
+			return 1;
+		}
+		for (int j = 0; j < i; ++j) {
+			if (packets[j].id == p.id) {
+				std::cerr << "Packet IDs must be unique.\n";
+				return 1;
+			}
+		}
+	}
+
+	run_demo<ListScheduler>("Sorted linked list", packets, count, list_order);
+	run_demo<AvlScheduler>("AVL tree", packets, count, avl_order);
+	run_demo<HeapScheduler>("Binary min-heap", packets, count, heap_order);
+
+	for (int i = 0; i < count; ++i) {
+		if (list_order[i] != avl_order[i] || list_order[i] != heap_order[i]) {
+			std::cerr << "ERROR: schedulers produced different packet orders.\n";
+			return 1;
+		}
 	}
 	std::cout << "\nPASS: all three structures produced the same schedule.\n";
 	return 0;
