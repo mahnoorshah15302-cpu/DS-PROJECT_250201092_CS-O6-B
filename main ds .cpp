@@ -1,8 +1,11 @@
 #include <algorithm>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 
-// Version 2: same three custom schedulers, but packets are entered at runtime.
+// Version 3: choose manual packet entry or load packet rows from a CSV file.
 // The scheduler key is (arrival time, priority, deadline, packet ID).
 
 constexpr int MAX_PACKETS = 100;
@@ -204,6 +207,66 @@ public:
 	}
 };
 
+bool valid_packet(const Packet& p) {
+	return p.arrival_ms >= 0 && p.priority >= 0 && p.priority <= 7 &&
+		p.deadline_ms >= p.arrival_ms && p.transmission_ms > 0;
+}
+
+bool parse_csv_packet(const std::string& line, Packet& p) {
+	std::stringstream row(line);
+	std::string field;
+	int values[5];
+	for (int i = 0; i < 5; ++i) {
+		if (!std::getline(row, field, ',')) return false;
+		std::stringstream cell(field);
+		char extra;
+		if (!(cell >> values[i]) || (cell >> extra)) return false;
+	}
+	p = { values[0], values[1], values[2], values[3], values[4] };
+	return valid_packet(p);
+}
+
+bool add_packet_checked(Packet packets[], int& count, const Packet& p) {
+	if (count == MAX_PACKETS || !valid_packet(p)) return false;
+	for (int i = 0; i < count; ++i) {
+		if (packets[i].id == p.id) return false;
+	}
+	packets[count++] = p;
+	return true;
+}
+
+bool load_csv(const std::string& path, Packet packets[], int& count) {
+	std::ifstream input(path);
+	if (!input) {
+		std::cerr << "Cannot open file: " << path << '\n';
+		return false;
+	}
+	std::string line;
+	int line_number = 0;
+	while (std::getline(input, line)) {
+		++line_number;
+		if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+
+		Packet p{};
+		if (!parse_csv_packet(line, p)) {
+			// Allow one optional, human-readable header on the first nonblank line.
+			if (count == 0 && (line.find("id,") == 0 || line.find("packet_id,") == 0)) continue;
+			std::cerr << "Invalid CSV row at line " << line_number
+				<< ". Expected: id,arrival_ms,priority,deadline_ms,transmission_ms\n";
+			return false;
+		}
+		if (!add_packet_checked(packets, count, p)) {
+			std::cerr << "Invalid packet or duplicate ID at CSV line " << line_number << ".\n";
+			return false;
+		}
+	}
+	if (count == 0) {
+		std::cerr << "CSV file contains no packet rows.\n";
+		return false;
+	}
+	return true;
+}
+
 template <typename Scheduler>
 void run_demo(const char* name, const Packet packets[], int count, int order[]) {
 	Scheduler scheduler;
@@ -239,33 +302,43 @@ int main() {
 	int list_order[MAX_PACKETS]{};
 	int avl_order[MAX_PACKETS]{};
 	int heap_order[MAX_PACKETS]{};
-
 	int count = 0;
-	std::cout << "How many packets (1-" << MAX_PACKETS << ")? ";
-	if (!(std::cin >> count) || count < 1 || count > MAX_PACKETS) {
-		std::cerr << "Please enter a packet count from 1 to " << MAX_PACKETS << ".\n";
+
+	std::cout << "Choose input: 1 = type packets, 2 = load CSV: ";
+	int mode = 0;
+	if (!(std::cin >> mode) || (mode != 1 && mode != 2)) {
+		std::cerr << "Choose 1 or 2.\n";
 		return 1;
 	}
 
-	std::cout << "For each packet, enter: ID arrival_ms priority deadline_ms transmission_ms\n";
-	for (int i = 0; i < count; ++i) {
-		std::cout << "Packet " << (i + 1) << ": ";
-		Packet& p = packets[i];
-		if (!(std::cin >> p.id >> p.arrival_ms >> p.priority >> p.deadline_ms >> p.transmission_ms)) {
-			std::cerr << "Invalid input. Enter five whole numbers for every packet.\n";
+	if (mode == 1) {
+		std::cout << "How many packets (1-" << MAX_PACKETS << ")? ";
+		if (!(std::cin >> count) || count < 1 || count > MAX_PACKETS) {
+			std::cerr << "Please enter a packet count from 1 to " << MAX_PACKETS << ".\n";
 			return 1;
 		}
-		if (p.arrival_ms < 0 || p.priority < 0 || p.priority > 7 ||
-			p.deadline_ms < p.arrival_ms || p.transmission_ms <= 0) {
-			std::cerr << "Invalid packet: arrival >= 0, priority 0-7, deadline >= arrival, transmission > 0.\n";
-			return 1;
-		}
-		for (int j = 0; j < i; ++j) {
-			if (packets[j].id == p.id) {
-				std::cerr << "Packet IDs must be unique.\n";
+		const int requested = count;
+		count = 0;
+		std::cout << "For each packet, enter: ID arrival_ms priority deadline_ms transmission_ms\n";
+		for (int i = 0; i < requested; ++i) {
+			Packet p{};
+			std::cout << "Packet " << (i + 1) << ": ";
+			if (!(std::cin >> p.id >> p.arrival_ms >> p.priority >> p.deadline_ms >> p.transmission_ms)) {
+				std::cerr << "Invalid input. Enter five whole numbers for every packet.\n";
+				return 1;
+			}
+			if (!add_packet_checked(packets, count, p)) {
+				std::cerr << "Invalid packet or duplicate ID. Check all packet fields.\n";
 				return 1;
 			}
 		}
+	}
+	else {
+		std::string path;
+		std::cout << "CSV path (for example packets.csv): ";
+		std::cin >> path;
+		if (!load_csv(path, packets, count)) return 1;
+		std::cout << "Loaded " << count << " packets from " << path << ".\n";
 	}
 
 	run_demo<ListScheduler>("Sorted linked list", packets, count, list_order);
