@@ -1,0 +1,6 @@
+id,arrival_ms,priority,deadline_ms,transmission_ms
+101,0,2,12,4
+102,1,0,8,3
+103,1,1,20,2
+104,3,0,10,2
+105,5,2,25,3
