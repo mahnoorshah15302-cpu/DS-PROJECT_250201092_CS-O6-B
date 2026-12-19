@@ -355,13 +355,95 @@ void print_summary(const char* name, const Summary& s, int count) {
 		<< ", order_digest=" << s.digest << '\n';
 }
 
+bool same_result(const Summary& a, const Summary& b) {
+	return a.digest == b.digest && a.missed == b.missed && a.finish_ns == b.finish_ns &&
+		a.total_wait_ns == b.total_wait_ns;
+}
+
+void write_benchmark_row(std::ofstream& output, int n, int repeat,
+	const char* name, const Summary& s) {
+	const double total_ms = s.build_ms + s.dispatch_ms;
+	const double ops_per_second = total_ms > 0
+		? (2.0 * n) / (total_ms / 1000.0) : 0;
+	output << n << ',' << repeat << ',' << name << ','
+		<< s.build_ms << ',' << s.dispatch_ms << ',' << total_ms << ','
+		<< ops_per_second << ',' << s.missed << ','
+		<< static_cast<double>(s.total_wait_ns / n) << ','
+		<< s.finish_ns << ',' << s.digest << '\n';
+}
+
+bool run_benchmark_sweep() {
+	const int sizes[] = { 10000, 25000, 50000, 100000 };
+	const int repeats = 5;
+	std::ofstream output("benchmark_results.csv");
+	if (!output) {
+		std::cerr << "Could not create benchmark_results.csv.\n";
+		return false;
+	}
+	output << "records,repeat,structure,build_ms,dispatch_ms,total_ms,ops_per_sec,"
+		"deadline_misses,average_wait_ns,makespan_ns,order_digest\n";
+
+	Packet* packets = new Packet[MAX_PACKETS];
+	for (std::size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+		const int expected_count = sizes[si];
+		const std::string path = "packets_" + std::to_string(expected_count) + ".csv";
+		int count = 0;
+		std::cout << "Loading " << path << "...\n";
+		if (!load_csv(path, packets, count) || count != expected_count) {
+			std::cerr << "Expected " << expected_count << " rows in " << path
+				<< ", but loaded " << count << ".\n";
+			delete[] packets;
+			return false;
+		}
+
+		for (int repeat = 1; repeat <= repeats; ++repeat) {
+			Summary list, avl, heap;
+			// Rotate run order to reduce a consistent first/last-run bias.
+			if (repeat % 3 == 1) {
+				list = simulate<ListScheduler>(packets, count);
+				avl = simulate<AvlScheduler>(packets, count);
+				heap = simulate<HeapScheduler>(packets, count);
+			}
+			else if (repeat % 3 == 2) {
+				avl = simulate<AvlScheduler>(packets, count);
+				heap = simulate<HeapScheduler>(packets, count);
+				list = simulate<ListScheduler>(packets, count);
+			}
+			else {
+				heap = simulate<HeapScheduler>(packets, count);
+				list = simulate<ListScheduler>(packets, count);
+				avl = simulate<AvlScheduler>(packets, count);
+			}
+			if (!same_result(list, avl) || !same_result(list, heap)) {
+				std::cerr << "Scheduler mismatch at N=" << count
+					<< ", repeat " << repeat << ".\n";
+				delete[] packets;
+				return false;
+			}
+			write_benchmark_row(output, count, repeat, "list", list);
+			write_benchmark_row(output, count, repeat, "avl", avl);
+			write_benchmark_row(output, count, repeat, "heap", heap);
+			std::cout << "N=" << count << " repeat=" << repeat
+				<< " | total ms (list, AVL, heap): "
+				<< list.build_ms + list.dispatch_ms << ", "
+				<< avl.build_ms + avl.dispatch_ms << ", "
+				<< heap.build_ms + heap.dispatch_ms << " | PASS\n";
+		}
+	}
+	delete[] packets;
+	output.close();
+	std::cout << "Saved 60 benchmark rows to benchmark_results.csv.\n";
+	return true;
+}
+
 int main() {
-	std::cout << "Choose: 1 = generate dataset, 2 = run CSV: ";
+	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes: ";
 	int mode = 0;
-	if (!(std::cin >> mode) || (mode != 1 && mode != 2)) {
-		std::cerr << "Choose 1 or 2.\n";
+	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3)) {
+		std::cerr << "Choose 1, 2, or 3.\n";
 		return 1;
 	}
+	if (mode == 3) return run_benchmark_sweep() ? 0 : 1;
 	std::string path;
 	if (mode == 1) {
 		int requested_count = 0;
