@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -306,12 +307,16 @@ struct Summary {
 	std::uint64_t digest = 14695981039346656037ULL;
 	long double total_wait_ns = 0;
 	std::uint64_t finish_ns = 0;
+	double build_ms = 0;
+	double dispatch_ms = 0;
 };
 
 template <typename Scheduler>
 Summary simulate(const Packet* packets, int count) {
 	Scheduler scheduler;
+	const auto build_start = std::chrono::steady_clock::now();
 	for (int i = 0; i < count; ++i) scheduler.insert(packets[i]);
+	const auto dispatch_start = std::chrono::steady_clock::now();
 	Summary result;
 	std::uint64_t clock_ns = 0;
 	for (int i = 0; i < count; ++i) {
@@ -329,11 +334,21 @@ Summary simulate(const Packet* packets, int count) {
 		}
 	}
 	result.finish_ns = clock_ns;
+	const auto dispatch_end = std::chrono::steady_clock::now();
+	result.build_ms = std::chrono::duration<double, std::milli>(dispatch_start - build_start).count();
+	result.dispatch_ms = std::chrono::duration<double, std::milli>(dispatch_end - dispatch_start).count();
 	return result;
 }
 
 void print_summary(const char* name, const Summary& s, int count) {
+	const double total_ms = s.build_ms + s.dispatch_ms;
+	const double operations = static_cast<double>(count) * 2.0;
+	const double ops_per_second = total_ms > 0 ? operations / (total_ms / 1000.0) : 0;
 	std::cout << name << ": packets=" << count
+		<< ", build_ms=" << s.build_ms
+		<< ", dispatch_ms=" << s.dispatch_ms
+		<< ", total_ms=" << total_ms
+		<< ", insert+dispatch_ops_per_sec=" << ops_per_second
 		<< ", missed=" << s.missed
 		<< ", average_wait_ns=" << static_cast<double>(s.total_wait_ns / count)
 		<< ", makespan_ns=" << s.finish_ns
