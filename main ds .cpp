@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-// Scale step: load up to 100,000 CSV packets and run the same simulation
+// Scaling step: generate/load up to 100,000 packets and run the same simulation
 // through three manually implemented priority schedulers.
 constexpr int MAX_PACKETS = 100000;
 constexpr std::uint64_t LINK_MBPS = 1000;
@@ -356,7 +356,7 @@ void print_summary(const char* name, const Summary& s, int count) {
 }
 
 int main() {
-	std::cout << "Choose: 1 = generate 50,000 packet CSV, 2 = run CSV: ";
+	std::cout << "Choose: 1 = generate dataset, 2 = run CSV: ";
 	int mode = 0;
 	if (!(std::cin >> mode) || (mode != 1 && mode != 2)) {
 		std::cerr << "Choose 1 or 2.\n";
@@ -364,10 +364,18 @@ int main() {
 	}
 	std::string path;
 	if (mode == 1) {
-		std::cout << "Output CSV filename (for example packets_50000.csv): ";
+		int requested_count = 0;
+		std::cout << "Choose dataset size (10000, 25000, 50000, or 100000): ";
+		if (!(std::cin >> requested_count) ||
+			(requested_count != 10000 && requested_count != 25000 &&
+				requested_count != 50000 && requested_count != 100000)) {
+			std::cerr << "Enter one of: 10000, 25000, 50000, 100000.\n";
+			return 1;
+		}
+		std::cout << "Output CSV filename (example: packets_" << requested_count << ".csv): ";
 		std::getline(std::cin >> std::ws, path);
-		if (!generate_csv(path, 50000)) return 1;
-		std::cout << "Generated 50000 packet records in " << path << ".\n";
+		if (!generate_csv(path, requested_count)) return 1;
+		std::cout << "Generated " << requested_count << " packet records in " << path << ".\n";
 		return 0;
 	}
 
