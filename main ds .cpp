@@ -1,31 +1,134 @@
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 
-// Version 3: choose manual packet entry or load packet rows from a CSV file.
-// The scheduler key is (arrival time, priority, deadline, packet ID).
-
-constexpr int MAX_PACKETS = 100;
+// Scale step: load up to 100,000 CSV packets and run the same simulation
+// through three manually implemented priority schedulers.
+constexpr int MAX_PACKETS = 100000;
+constexpr std::uint64_t LINK_MBPS = 1000;
 
 struct Packet {
-	int id;
-	int arrival_ms;
-	int priority;       // 0 is the highest priority
-	int deadline_ms;
-	int transmission_ms;
+	std::uint32_t id;
+	std::uint64_t arrival_ns;
+	std::uint32_t size_bytes;
+	int priority; // 0 is highest
+	std::uint32_t flow_id;
+	std::uint64_t deadline_ns;
 };
 
+// One shared total order is important: every structure must schedule packets
+// according to exactly the same rule.
 bool before(const Packet& a, const Packet& b) {
-	if (a.arrival_ms != b.arrival_ms) return a.arrival_ms < b.arrival_ms;
+	if (a.arrival_ns != b.arrival_ns) return a.arrival_ns < b.arrival_ns;
 	if (a.priority != b.priority) return a.priority < b.priority;
-	if (a.deadline_ms != b.deadline_ms) return a.deadline_ms < b.deadline_ms;
+	if (a.deadline_ns != b.deadline_ns) return a.deadline_ns < b.deadline_ns;
 	return a.id < b.id;
 }
 
-// 1) Sorted singly linked list: insert O(n), pop minimum O(1).
+// A small custom hash set used only to reject duplicate packet IDs while
+// reading the file. It is not used to implement any scheduler.
+class IdChecker {
+	static constexpr std::size_t TABLE_SIZE = 262144; // power of two; < 50% full at 100k
+	std::uint32_t* keys_ = new std::uint32_t[TABLE_SIZE]{};
+	bool* occupied_ = new bool[TABLE_SIZE] {};
+public:
+	~IdChecker() { delete[] keys_; delete[] occupied_; }
+	IdChecker() = default;
+	IdChecker(const IdChecker&) = delete;
+	IdChecker& operator=(const IdChecker&) = delete;
+
+	bool insert(std::uint32_t id) {
+		std::size_t slot = (static_cast<std::uint64_t>(id) * 2654435761ULL) & (TABLE_SIZE - 1);
+		while (occupied_[slot]) {
+			if (keys_[slot] == id) return false;
+			slot = (slot + 1) & (TABLE_SIZE - 1);
+		}
+		occupied_[slot] = true;
+		keys_[slot] = id;
+		return true;
+	}
+};
+
+bool parse_unsigned(const std::string& text, std::uint64_t& value) {
+	if (text.empty() || text[0] == '-') return false;
+	std::stringstream input(text);
+	unsigned long long temporary;
+	char extra;
+	if (!(input >> temporary) || (input >> extra)) return false;
+	value = static_cast<std::uint64_t>(temporary);
+	return true;
+}
+
+bool parse_packet_row(const std::string& line, Packet& packet) {
+	std::stringstream row(line);
+	std::string fields[6];
+	for (int i = 0; i < 6; ++i) {
+		if (!std::getline(row, fields[i], ',')) return false;
+	}
+	std::string extra;
+	if (std::getline(row, extra, ',')) return false;
+
+	std::uint64_t v[6];
+	for (int i = 0; i < 6; ++i) {
+		if (!parse_unsigned(fields[i], v[i])) return false;
+	}
+	if (v[0] > std::numeric_limits<std::uint32_t>::max() ||
+		v[2] == 0 || v[2] > std::numeric_limits<std::uint32_t>::max() ||
+		v[3] > 7 || v[4] > std::numeric_limits<std::uint32_t>::max() ||
+		v[5] < v[1]) return false;
+
+	packet = { static_cast<std::uint32_t>(v[0]), v[1],
+			  static_cast<std::uint32_t>(v[2]), static_cast<int>(v[3]),
+			  static_cast<std::uint32_t>(v[4]), v[5] };
+	return true;
+}
+
+bool load_csv(const std::string& path, Packet* packets, int& count) {
+	std::ifstream file(path.c_str());
+	if (!file) {
+		std::cerr << "Could not open CSV: " << path << '\n';
+		return false;
+	}
+
+	IdChecker ids;
+	std::string line;
+	int line_number = 0;
+	while (std::getline(file, line)) {
+		++line_number;
+		if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+		if (count == 0 && line.find("packet_id,") == 0) continue; // CSV header
+		if (count == MAX_PACKETS) {
+			std::cerr << "This learning step supports at most " << MAX_PACKETS << " records.\n";
+			return false;
+		}
+
+		Packet packet{};
+		if (!parse_packet_row(line, packet)) {
+			std::cerr << "Invalid CSV row " << line_number
+				<< ". Required: packet_id,arrival_time_ns,size_bytes,priority,flow_id,deadline_ns\n";
+			return false;
+		}
+		if (!ids.insert(packet.id)) {
+			std::cerr << "Duplicate packet ID at CSV row " << line_number << ".\n";
+			return false;
+		}
+		packets[count++] = packet;
+	}
+	if (count == 0) {
+		std::cerr << "CSV has no packet records.\n";
+		return false;
+	}
+	return true;
+}
+
+// 1) Sorted singly linked list. Insertion is O(n) in general, but appending a
+// packet later than the current tail is O(1). The generated dataset is ordered
+// by arrival time, making this fast path useful without changing correctness.
 class ListScheduler {
 	struct Node {
 		Packet packet;
@@ -33,14 +136,10 @@ class ListScheduler {
 		explicit Node(const Packet& p) : packet(p), next(nullptr) {}
 	};
 	Node* head_ = nullptr;
-
+	Node* tail_ = nullptr;
 public:
 	~ListScheduler() {
-		while (head_) {
-			Node* old = head_;
-			head_ = head_->next;
-			delete old;
-		}
+		while (head_) { Node* old = head_; head_ = head_->next; delete old; }
 	}
 	ListScheduler() = default;
 	ListScheduler(const ListScheduler&) = delete;
@@ -48,28 +147,27 @@ public:
 
 	void insert(const Packet& p) {
 		Node* node = new Node(p);
-		if (!head_ || before(p, head_->packet)) {
-			node->next = head_;
-			head_ = node;
-			return;
-		}
-		Node* cur = head_;
-		while (cur->next && !before(p, cur->next->packet)) cur = cur->next;
-		node->next = cur->next;
-		cur->next = node;
+		if (!head_) { head_ = tail_ = node; return; }
+		if (!before(p, tail_->packet)) { tail_->next = node; tail_ = node; return; }
+		if (before(p, head_->packet)) { node->next = head_; head_ = node; return; }
+		Node* current = head_;
+		while (current->next && !before(p, current->next->packet)) current = current->next;
+		node->next = current->next;
+		current->next = node;
+		if (!node->next) tail_ = node;
 	}
-	bool empty() const { return head_ == nullptr; }
 	Packet pop_min() {
-		if (empty()) throw std::runtime_error("List is empty");
+		if (!head_) throw std::runtime_error("List is empty");
 		Node* old = head_;
 		Packet result = old->packet;
 		head_ = old->next;
+		if (!head_) tail_ = nullptr;
 		delete old;
 		return result;
 	}
 };
 
-// 2) AVL tree: balanced BST; the smallest packet is the leftmost node.
+// 2) AVL tree. Height is maintained after insertion/deletion and rotations.
 class AvlScheduler {
 	struct Node {
 		Packet packet;
@@ -79,42 +177,23 @@ class AvlScheduler {
 		explicit Node(const Packet& p) : packet(p), left(nullptr), right(nullptr), height(1) {}
 	};
 	Node* root_ = nullptr;
-
 	static int height(Node* n) { return n ? n->height : 0; }
-	static void update(Node* n) {
-		n->height = 1 + std::max(height(n->left), height(n->right));
-	}
+	static void update(Node* n) { n->height = 1 + std::max(height(n->left), height(n->right)); }
 	static int balance(Node* n) { return height(n->left) - height(n->right); }
 	static Node* rotate_right(Node* y) {
-		Node* x = y->left;
-		Node* middle = x->right;
-		x->right = y;
-		y->left = middle;
-		update(y);
-		update(x);
-		return x;
+		Node* x = y->left; Node* middle = x->right; x->right = y; y->left = middle;
+		update(y); update(x); return x;
 	}
 	static Node* rotate_left(Node* x) {
-		Node* y = x->right;
-		Node* middle = y->left;
-		y->left = x;
-		x->right = middle;
-		update(x);
-		update(y);
-		return y;
+		Node* y = x->right; Node* middle = y->left; y->left = x; x->right = middle;
+		update(x); update(y); return y;
 	}
 	static Node* rebalance(Node* n) {
 		if (!n) return nullptr;
 		update(n);
-		const int b = balance(n);
-		if (b > 1) {
-			if (balance(n->left) < 0) n->left = rotate_left(n->left);
-			return rotate_right(n);
-		}
-		if (b < -1) {
-			if (balance(n->right) > 0) n->right = rotate_right(n->right);
-			return rotate_left(n);
-		}
+		int b = balance(n);
+		if (b > 1) { if (balance(n->left) < 0) n->left = rotate_left(n->left); return rotate_right(n); }
+		if (b < -1) { if (balance(n->right) > 0) n->right = rotate_right(n->right); return rotate_left(n); }
 		return n;
 	}
 	static Node* insert_node(Node* n, const Packet& p) {
@@ -124,233 +203,180 @@ class AvlScheduler {
 		return rebalance(n);
 	}
 	static Node* remove_leftmost(Node* n) {
-		if (!n->left) {
-			Node* right = n->right;
-			delete n;
-			return right;
-		}
-		n->left = remove_leftmost(n->left);
-		return rebalance(n);
+		if (!n->left) { Node* right = n->right; delete n; return right; }
+		n->left = remove_leftmost(n->left); return rebalance(n);
 	}
-	static void destroy(Node* n) {
-		if (!n) return;
-		destroy(n->left);
-		destroy(n->right);
-		delete n;
-	}
-
+	static void destroy(Node* n) { if (n) { destroy(n->left); destroy(n->right); delete n; } }
 public:
 	~AvlScheduler() { destroy(root_); }
 	AvlScheduler() = default;
 	AvlScheduler(const AvlScheduler&) = delete;
 	AvlScheduler& operator=(const AvlScheduler&) = delete;
-
 	void insert(const Packet& p) { root_ = insert_node(root_, p); }
-	bool empty() const { return root_ == nullptr; }
 	Packet pop_min() {
-		if (empty()) throw std::runtime_error("AVL tree is empty");
-		Node* smallest = root_;
-		while (smallest->left) smallest = smallest->left;
-		Packet result = smallest->packet;
-		root_ = remove_leftmost(root_);
-		return result;
+		if (!root_) throw std::runtime_error("AVL tree is empty");
+		Node* smallest = root_; while (smallest->left) smallest = smallest->left;
+		Packet result = smallest->packet; root_ = remove_leftmost(root_); return result;
 	}
 };
 
-// 3) Binary min-heap stored in a manually allocated array.
+// 3) Manually managed binary min-heap array.
 class HeapScheduler {
-	Packet* items_;
+	Packet* items_ = new Packet[MAX_PACKETS];
 	int size_ = 0;
-	int capacity_;
-
-	void swap_items(int a, int b) {
-		Packet temp = items_[a];
-		items_[a] = items_[b];
-		items_[b] = temp;
-	}
-
+	void swap_items(int a, int b) { Packet t = items_[a]; items_[a] = items_[b]; items_[b] = t; }
 public:
-	explicit HeapScheduler(int capacity = MAX_PACKETS)
-		: items_(new Packet[capacity]), capacity_(capacity) {}
 	~HeapScheduler() { delete[] items_; }
+	HeapScheduler() = default;
 	HeapScheduler(const HeapScheduler&) = delete;
 	HeapScheduler& operator=(const HeapScheduler&) = delete;
-
-	bool empty() const { return size_ == 0; }
 	void insert(const Packet& p) {
-		if (size_ == capacity_) throw std::runtime_error("Heap capacity reached");
-		int child = size_++;
-		items_[child] = p;
+		if (size_ == MAX_PACKETS) throw std::runtime_error("Heap capacity reached");
+		int child = size_++; items_[child] = p;
 		while (child > 0) {
-			const int parent = (child - 1) / 2;
+			int parent = (child - 1) / 2;
 			if (!before(items_[child], items_[parent])) break;
-			swap_items(child, parent);
-			child = parent;
+			swap_items(child, parent); child = parent;
 		}
 	}
 	Packet pop_min() {
-		if (empty()) throw std::runtime_error("Heap is empty");
-		Packet result = items_[0];
-		items_[0] = items_[--size_];
+		if (size_ == 0) throw std::runtime_error("Heap is empty");
+		Packet result = items_[0]; items_[0] = items_[--size_];
 		int parent = 0;
 		while (true) {
-			const int left = 2 * parent + 1;
-			const int right = left + 1;
-			int smallest = parent;
+			int left = 2 * parent + 1, right = left + 1, smallest = parent;
 			if (left < size_ && before(items_[left], items_[smallest])) smallest = left;
 			if (right < size_ && before(items_[right], items_[smallest])) smallest = right;
 			if (smallest == parent) break;
-			swap_items(parent, smallest);
-			parent = smallest;
+			swap_items(parent, smallest); parent = smallest;
 		}
 		return result;
 	}
 };
 
-bool valid_packet(const Packet& p) {
-	return p.arrival_ms >= 0 && p.priority >= 0 && p.priority <= 7 &&
-		p.deadline_ms >= p.arrival_ms && p.transmission_ms > 0;
+
+// C++-only dataset generator: deterministic across runs because it uses a
+// small explicitly defined PRNG rather than a language-specific distribution.
+std::uint64_t random_next(std::uint64_t& state) {
+	std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+	return z ^ (z >> 31);
 }
 
-bool parse_csv_packet(const std::string& line, Packet& p) {
-	std::stringstream row(line);
-	std::string field;
-	int values[5];
-	for (int i = 0; i < 5; ++i) {
-		if (!std::getline(row, field, ',')) return false;
-		std::stringstream cell(field);
-		char extra;
-		if (!(cell >> values[i]) || (cell >> extra)) return false;
-	}
-	p = { values[0], values[1], values[2], values[3], values[4] };
-	return valid_packet(p);
+std::uint64_t random_between(std::uint64_t& state, std::uint64_t low, std::uint64_t high) {
+	return low + random_next(state) % (high - low + 1);
 }
 
-bool add_packet_checked(Packet packets[], int& count, const Packet& p) {
-	if (count == MAX_PACKETS || !valid_packet(p)) return false;
-	for (int i = 0; i < count; ++i) {
-		if (packets[i].id == p.id) return false;
-	}
-	packets[count++] = p;
-	return true;
-}
-
-bool load_csv(const std::string& path, Packet packets[], int& count) {
-	std::ifstream input(path);
-	if (!input) {
-		std::cerr << "Cannot open file: " << path << '\n';
+bool generate_csv(const std::string& path, int count) {
+	std::ofstream file(path.c_str());
+	if (!file) {
+		std::cerr << "Could not create CSV file: " << path << '\n';
 		return false;
 	}
-	std::string line;
-	int line_number = 0;
-	while (std::getline(input, line)) {
-		++line_number;
-		if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+	file << "packet_id,arrival_time_ns,size_bytes,priority,flow_id,deadline_ns\n";
+	std::uint64_t state = 2026;
+	std::uint64_t arrival_ns = 0;
+	for (int i = 1; i <= count; ++i) {
+		if (i == 1 || random_between(state, 1, 100) <= 18)
+			arrival_ns += random_between(state, 1000, 50000);
+		else
+			arrival_ns += random_between(state, 0, 200);
 
-		Packet p{};
-		if (!parse_csv_packet(line, p)) {
-			// Allow one optional, human-readable header on the first nonblank line.
-			if (count == 0 && (line.find("id,") == 0 || line.find("packet_id,") == 0)) continue;
-			std::cerr << "Invalid CSV row at line " << line_number
-				<< ". Expected: id,arrival_ms,priority,deadline_ms,transmission_ms\n";
-			return false;
-		}
-		if (!add_packet_checked(packets, count, p)) {
-			std::cerr << "Invalid packet or duplicate ID at CSV line " << line_number << ".\n";
-			return false;
-		}
+		const std::uint32_t size = static_cast<std::uint32_t>(random_between(state, 64, 1518));
+		const std::uint64_t q = random_between(state, 0, 99);
+		const int priority = q < 8 ? 0 : q < 22 ? 1 : q < 40 ? 2 : q < 58 ? 3 :
+			q < 74 ? 4 : q < 86 ? 5 : q < 94 ? 6 : 7;
+		const std::uint32_t flow = static_cast<std::uint32_t>(random_between(state, 1, 1000));
+		const std::uint64_t budget = random_between(state, 2000000, 8000000) +
+			static_cast<std::uint64_t>(priority) * 500000;
+		file << i << ',' << arrival_ns << ',' << size << ',' << priority << ','
+			<< flow << ',' << (arrival_ns + budget) << '\n';
 	}
-	if (count == 0) {
-		std::cerr << "CSV file contains no packet rows.\n";
-		return false;
-	}
-	return true;
+	return static_cast<bool>(file);
 }
+
+std::uint64_t duration_ns(std::uint32_t bytes) {
+	const std::uint64_t bits_times_1000 = static_cast<std::uint64_t>(bytes) * 8000;
+	return (bits_times_1000 + LINK_MBPS - 1) / LINK_MBPS;
+}
+
+struct Summary {
+	int missed = 0;
+	std::uint64_t digest = 14695981039346656037ULL;
+	long double total_wait_ns = 0;
+	std::uint64_t finish_ns = 0;
+};
 
 template <typename Scheduler>
-void run_demo(const char* name, const Packet packets[], int count, int order[]) {
+Summary simulate(const Packet* packets, int count) {
 	Scheduler scheduler;
 	for (int i = 0; i < count; ++i) scheduler.insert(packets[i]);
-
-	int clock_ms = 0;
-	int missed = 0;
-	int total_wait = 0;
-
-	std::cout << "\n" << name << "\n";
-	std::cout << "ID  arrival  priority  start  finish  wait  deadline  result\n";
+	Summary result;
+	std::uint64_t clock_ns = 0;
 	for (int i = 0; i < count; ++i) {
-		const Packet p = scheduler.pop_min();
-		order[i] = p.id;
-		const int start = std::max(clock_ms, p.arrival_ms);
-		const int finish = start + p.transmission_ms;
-		const int wait = start - p.arrival_ms;
-		const bool late = finish > p.deadline_ms;
-		std::cout << p.id << "   " << p.arrival_ms << "        " << p.priority
-			<< "         " << start << "      " << finish << "       " << wait
-			<< "     " << p.deadline_ms << "        " << (late ? "MISSED" : "OK") << '\n';
-		clock_ms = finish;
-		total_wait += wait;
-		missed += late ? 1 : 0;
+		Packet p = scheduler.pop_min();
+		const std::uint64_t start = std::max(clock_ns, p.arrival_ns);
+		const std::uint64_t finish = start + duration_ns(p.size_bytes);
+		const std::uint64_t wait = start - p.arrival_ns;
+		if (finish > p.deadline_ns) ++result.missed;
+		result.total_wait_ns += wait;
+		clock_ns = finish;
+		// FNV-1a over dispatched packet IDs; equal digest means same order here.
+		for (int b = 0; b < 4; ++b) {
+			result.digest ^= (p.id >> (8 * b)) & 0xffU;
+			result.digest *= 1099511628211ULL;
+		}
 	}
-	std::cout << "Missed deadlines: " << missed
-		<< " | Average wait: " << (static_cast<double>(total_wait) / count)
-		<< " ms\n";
+	result.finish_ns = clock_ns;
+	return result;
+}
+
+void print_summary(const char* name, const Summary& s, int count) {
+	std::cout << name << ": packets=" << count
+		<< ", missed=" << s.missed
+		<< ", average_wait_ns=" << static_cast<double>(s.total_wait_ns / count)
+		<< ", makespan_ns=" << s.finish_ns
+		<< ", order_digest=" << s.digest << '\n';
 }
 
 int main() {
-	Packet packets[MAX_PACKETS];
-	int list_order[MAX_PACKETS]{};
-	int avl_order[MAX_PACKETS]{};
-	int heap_order[MAX_PACKETS]{};
-	int count = 0;
-
-	std::cout << "Choose input: 1 = type packets, 2 = load CSV: ";
+	std::cout << "Choose: 1 = generate 50,000 packet CSV, 2 = run CSV: ";
 	int mode = 0;
 	if (!(std::cin >> mode) || (mode != 1 && mode != 2)) {
 		std::cerr << "Choose 1 or 2.\n";
 		return 1;
 	}
-
+	std::string path;
 	if (mode == 1) {
-		std::cout << "How many packets (1-" << MAX_PACKETS << ")? ";
-		if (!(std::cin >> count) || count < 1 || count > MAX_PACKETS) {
-			std::cerr << "Please enter a packet count from 1 to " << MAX_PACKETS << ".\n";
-			return 1;
-		}
-		const int requested = count;
-		count = 0;
-		std::cout << "For each packet, enter: ID arrival_ms priority deadline_ms transmission_ms\n";
-		for (int i = 0; i < requested; ++i) {
-			Packet p{};
-			std::cout << "Packet " << (i + 1) << ": ";
-			if (!(std::cin >> p.id >> p.arrival_ms >> p.priority >> p.deadline_ms >> p.transmission_ms)) {
-				std::cerr << "Invalid input. Enter five whole numbers for every packet.\n";
-				return 1;
-			}
-			if (!add_packet_checked(packets, count, p)) {
-				std::cerr << "Invalid packet or duplicate ID. Check all packet fields.\n";
-				return 1;
-			}
-		}
-	}
-	else {
-		std::string path;
-		std::cout << "CSV path (for example packets.csv): ";
-		std::cin >> path;
-		if (!load_csv(path, packets, count)) return 1;
-		std::cout << "Loaded " << count << " packets from " << path << ".\n";
+		std::cout << "Output CSV filename (for example packets_50000.csv): ";
+		std::getline(std::cin >> std::ws, path);
+		if (!generate_csv(path, 50000)) return 1;
+		std::cout << "Generated 50000 packet records in " << path << ".\n";
+		return 0;
 	}
 
-	run_demo<ListScheduler>("Sorted linked list", packets, count, list_order);
-	run_demo<AvlScheduler>("AVL tree", packets, count, avl_order);
-	run_demo<HeapScheduler>("Binary min-heap", packets, count, heap_order);
+	Packet* packets = new Packet[MAX_PACKETS]; // heap allocation avoids Windows stack limits
+	int count = 0;
+	std::cout << "CSV file path: ";
+	std::getline(std::cin >> std::ws, path); // paths containing spaces are accepted
+	if (!load_csv(path, packets, count)) { delete[] packets; return 1; }
+	std::cout << "Loaded " << count << " packet records. Running all three schedulers...\n";
 
-	for (int i = 0; i < count; ++i) {
-		if (list_order[i] != avl_order[i] || list_order[i] != heap_order[i]) {
-			std::cerr << "ERROR: schedulers produced different packet orders.\n";
-			return 1;
-		}
+	const Summary list = simulate<ListScheduler>(packets, count);
+	const Summary avl = simulate<AvlScheduler>(packets, count);
+	const Summary heap = simulate<HeapScheduler>(packets, count);
+	print_summary("Linked list", list, count);
+	print_summary("AVL tree", avl, count);
+	print_summary("Binary min-heap", heap, count);
+	delete[] packets;
+
+	if (list.digest != avl.digest || list.digest != heap.digest ||
+		list.missed != avl.missed || list.missed != heap.missed ||
+		list.finish_ns != avl.finish_ns || list.finish_ns != heap.finish_ns) {
+		std::cerr << "FAIL: scheduler outputs differ.\n";
+		return 1;
 	}
-	std::cout << "\nPASS: all three structures produced the same schedule.\n";
+	std::cout << "PASS: all three structures produced the same schedule and simulation totals.\n";
 	return 0;
 }
