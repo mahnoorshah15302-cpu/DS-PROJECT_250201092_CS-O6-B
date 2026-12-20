@@ -138,6 +138,7 @@ class ListScheduler {
 	};
 	Node* head_ = nullptr;
 	Node* tail_ = nullptr;
+	int size_ = 0;
 public:
 	~ListScheduler() {
 		while (head_) { Node* old = head_; head_ = head_->next; delete old; }
@@ -148,14 +149,36 @@ public:
 
 	void insert(const Packet& p) {
 		Node* node = new Node(p);
-		if (!head_) { head_ = tail_ = node; return; }
-		if (!before(p, tail_->packet)) { tail_->next = node; tail_ = node; return; }
-		if (before(p, head_->packet)) { node->next = head_; head_ = node; return; }
+		if (!head_) { head_ = tail_ = node; ++size_; return; }
+		if (!before(p, tail_->packet)) { tail_->next = node; tail_ = node; ++size_; return; }
+		if (before(p, head_->packet)) { node->next = head_; head_ = node; ++size_; return; }
 		Node* current = head_;
 		while (current->next && !before(p, current->next->packet)) current = current->next;
 		node->next = current->next;
 		current->next = node;
 		if (!node->next) tail_ = node;
+		++size_;
+	}
+	int size() const { return size_; }
+	bool find_id(std::uint32_t id) const {
+		for (Node* current = head_; current; current = current->next)
+			if (current->packet.id == id) return true;
+		return false;
+	}
+	bool cancel_id(std::uint32_t id) {
+		Node* previous = nullptr;
+		Node* current = head_;
+		while (current && current->packet.id != id) {
+			previous = current;
+			current = current->next;
+		}
+		if (!current) return false;
+		if (previous) previous->next = current->next;
+		else head_ = current->next;
+		if (tail_ == current) tail_ = previous;
+		delete current;
+		--size_;
+		return true;
 	}
 	const Packet& peek_min() const {
 		if (!head_) throw std::runtime_error("List is empty");
@@ -168,6 +191,7 @@ public:
 		head_ = old->next;
 		if (!head_) tail_ = nullptr;
 		delete old;
+		--size_;
 		return result;
 	}
 };
@@ -182,6 +206,7 @@ class AvlScheduler {
 		explicit Node(const Packet& p) : packet(p), left(nullptr), right(nullptr), height(1) {}
 	};
 	Node* root_ = nullptr;
+	int size_ = 0;
 	static int height(Node* n) { return n ? n->height : 0; }
 	static void update(Node* n) { n->height = 1 + std::max(height(n->left), height(n->right)); }
 	static int balance(Node* n) { return height(n->left) - height(n->right); }
@@ -212,12 +237,48 @@ class AvlScheduler {
 		n->left = remove_leftmost(n->left); return rebalance(n);
 	}
 	static void destroy(Node* n) { if (n) { destroy(n->left); destroy(n->right); delete n; } }
+	static Node* find_id_node(Node* n, std::uint32_t id) {
+		if (!n) return nullptr;
+		if (n->packet.id == id) return n;
+		Node* found = find_id_node(n->left, id);
+		return found ? found : find_id_node(n->right, id);
+	}
+	static Node* erase_key(Node* n, const Packet& key, bool& erased) {
+		if (!n) return nullptr;
+		if (before(key, n->packet)) n->left = erase_key(n->left, key, erased);
+		else if (before(n->packet, key)) n->right = erase_key(n->right, key, erased);
+		else {
+			erased = true;
+			if (!n->left || !n->right) {
+				Node* child = n->left ? n->left : n->right;
+				delete n;
+				return child;
+			}
+			Node* successor = n->right;
+			while (successor->left) successor = successor->left;
+			n->packet = successor->packet;
+			bool successor_removed = false;
+			n->right = erase_key(n->right, successor->packet, successor_removed);
+		}
+		return rebalance(n);
+	}
 public:
 	~AvlScheduler() { destroy(root_); }
 	AvlScheduler() = default;
 	AvlScheduler(const AvlScheduler&) = delete;
 	AvlScheduler& operator=(const AvlScheduler&) = delete;
-	void insert(const Packet& p) { root_ = insert_node(root_, p); }
+	void insert(const Packet& p) { root_ = insert_node(root_, p); ++size_; }
+	int size() const { return size_; }
+	bool find_id(std::uint32_t id) const { return find_id_node(root_, id) != nullptr; }
+	bool cancel_id(std::uint32_t id) {
+		Node* found = find_id_node(root_, id);
+		if (!found) return false;
+		const Packet key = found->packet;
+		bool erased = false;
+		root_ = erase_key(root_, key, erased);
+		if (erased) --size_;
+		return erased;
+	}
 	Packet peek_min() const {
 		if (!root_) throw std::runtime_error("AVL tree is empty");
 		Node* smallest = root_;
@@ -227,7 +288,7 @@ public:
 	Packet pop_min() {
 		if (!root_) throw std::runtime_error("AVL tree is empty");
 		Node* smallest = root_; while (smallest->left) smallest = smallest->left;
-		Packet result = smallest->packet; root_ = remove_leftmost(root_); return result;
+		Packet result = smallest->packet; root_ = remove_leftmost(root_); --size_; return result;
 	}
 };
 
@@ -236,6 +297,35 @@ class HeapScheduler {
 	Packet* items_ = new Packet[MAX_PACKETS];
 	int size_ = 0;
 	void swap_items(int a, int b) { Packet t = items_[a]; items_[a] = items_[b]; items_[b] = t; }
+	int find_index(std::uint32_t id) const {
+		for (int i = 0; i < size_; ++i) if (items_[i].id == id) return i;
+		return -1;
+	}
+	void remove_index(int index) {
+		--size_;
+		if (index == size_) return;
+		items_[index] = items_[size_];
+		if (index > 0 && before(items_[index], items_[(index - 1) / 2])) {
+			int child = index;
+			while (child > 0) {
+				int parent = (child - 1) / 2;
+				if (!before(items_[child], items_[parent])) break;
+				swap_items(child, parent);
+				child = parent;
+			}
+		}
+		else {
+			int parent = index;
+			while (true) {
+				int left = 2 * parent + 1, right = left + 1, smallest = parent;
+				if (left < size_ && before(items_[left], items_[smallest])) smallest = left;
+				if (right < size_ && before(items_[right], items_[smallest])) smallest = right;
+				if (smallest == parent) break;
+				swap_items(parent, smallest);
+				parent = smallest;
+			}
+		}
+	}
 public:
 	~HeapScheduler() { delete[] items_; }
 	HeapScheduler() = default;
@@ -249,6 +339,14 @@ public:
 			if (!before(items_[child], items_[parent])) break;
 			swap_items(child, parent); child = parent;
 		}
+	}
+	int size() const { return size_; }
+	bool find_id(std::uint32_t id) const { return find_index(id) >= 0; }
+	bool cancel_id(std::uint32_t id) {
+		const int index = find_index(id);
+		if (index < 0) return false;
+		remove_index(index);
+		return true;
 	}
 	const Packet& peek_min() const {
 		if (size_ == 0) throw std::runtime_error("Heap is empty");
@@ -394,6 +492,57 @@ bool run_peek_check(const std::string& path) {
 	return true;
 }
 
+template <typename Scheduler>
+bool check_find_cancel(const Packet* packets, int count, std::uint32_t target,
+	bool& was_found, bool& was_canceled,
+	bool& found_after, bool& canceled_twice,
+	std::uint32_t& next_id, int& size_before, int& size_after) {
+	if (count < 2) return false;
+	Scheduler scheduler;
+	for (int i = 0; i < count; ++i) scheduler.insert(packets[i]);
+	size_before = scheduler.size();
+	was_found = scheduler.find_id(target);
+	was_canceled = scheduler.cancel_id(target);
+	found_after = scheduler.find_id(target);
+	canceled_twice = scheduler.cancel_id(target);
+	size_after = scheduler.size();
+	if (scheduler.find_id(target) || !was_found || !was_canceled || found_after || canceled_twice ||
+		size_after != size_before - 1)
+		return false;
+	next_id = scheduler.peek_min().id;
+	return true;
+}
+
+bool run_find_cancel_check(const std::string& path, std::uint32_t target) {
+	Packet* packets = new Packet[MAX_PACKETS];
+	int count = 0;
+	if (!load_csv(path, packets, count)) { delete[] packets; return false; }
+	bool lf = false, lc = false, la = true, ld = true;
+	bool af = false, ac = false, aa = true, ad = true;
+	bool hf = false, hc = false, ha = true, hd = true;
+	std::uint32_t ln = 0, an = 0, hn = 0;
+	int lb = 0, lz = 0, ab = 0, az = 0, hb = 0, hz = 0;
+	const bool lok = check_find_cancel<ListScheduler>(packets, count, target, lf, lc, la, ld, ln, lb, lz);
+	const bool aok = check_find_cancel<AvlScheduler>(packets, count, target, af, ac, aa, ad, an, ab, az);
+	const bool hok = check_find_cancel<HeapScheduler>(packets, count, target, hf, hc, ha, hd, hn, hb, hz);
+	delete[] packets;
+	std::cout << "ID " << target << " | list: found=" << (lf ? "yes" : "no")
+		<< ", canceled=" << (lc ? "yes" : "no") << ", found_after=" << (la ? "yes" : "no")
+		<< ", canceled_again=" << (ld ? "yes" : "no") << ", queue_size=" << lb << "->" << lz << ", next=" << ln << '\n';
+	std::cout << "ID " << target << " | AVL: found=" << (af ? "yes" : "no")
+		<< ", canceled=" << (ac ? "yes" : "no") << ", found_after=" << (aa ? "yes" : "no")
+		<< ", canceled_again=" << (ad ? "yes" : "no") << ", queue_size=" << ab << "->" << az << ", next=" << an << '\n';
+	std::cout << "ID " << target << " | heap: found=" << (hf ? "yes" : "no")
+		<< ", canceled=" << (hc ? "yes" : "no") << ", found_after=" << (ha ? "yes" : "no")
+		<< ", canceled_again=" << (hd ? "yes" : "no") << ", queue_size=" << hb << "->" << hz << ", next=" << hn << '\n';
+	if (!lok || !aok || !hok || ln != an || ln != hn) {
+		std::cerr << "FAIL: find/cancel results differ or target ID is absent.\n";
+		return false;
+	}
+	std::cout << "PASS: find/cancel worked consistently; canceled packet is no longer queued.\n";
+	return true;
+}
+
 bool same_result(const Summary& a, const Summary& b) {
 	return a.digest == b.digest && a.missed == b.missed && a.finish_ns == b.finish_ns &&
 		a.total_wait_ns == b.total_wait_ns;
@@ -476,10 +625,10 @@ bool run_benchmark_sweep() {
 }
 
 int main() {
-	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes, 4 = peek next packet: ";
+	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes, 4 = peek, 5 = find/cancel ID: ";
 	int mode = 0;
-	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3 && mode != 4)) {
-		std::cerr << "Choose 1, 2, 3, or 4.\n";
+	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3 && mode != 4 && mode != 5)) {
+		std::cerr << "Choose 1, 2, 3, 4, or 5.\n";
 		return 1;
 	}
 	if (mode == 3) return run_benchmark_sweep() ? 0 : 1;
@@ -488,6 +637,14 @@ int main() {
 		std::cout << "CSV file path: ";
 		std::getline(std::cin >> std::ws, path);
 		return run_peek_check(path) ? 0 : 1;
+	}
+	if (mode == 5) {
+		std::uint32_t target = 0;
+		std::cout << "CSV file path: ";
+		std::getline(std::cin >> std::ws, path);
+		std::cout << "Packet ID to find and cancel: ";
+		if (!(std::cin >> target)) { std::cerr << "Invalid packet ID.\n"; return 1; }
+		return run_find_cancel_check(path, target) ? 0 : 1;
 	}
 	if (mode == 1) {
 		int requested_count = 0;
