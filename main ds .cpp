@@ -157,6 +157,10 @@ public:
 		current->next = node;
 		if (!node->next) tail_ = node;
 	}
+	const Packet& peek_min() const {
+		if (!head_) throw std::runtime_error("List is empty");
+		return head_->packet;
+	}
 	Packet pop_min() {
 		if (!head_) throw std::runtime_error("List is empty");
 		Node* old = head_;
@@ -214,6 +218,12 @@ public:
 	AvlScheduler(const AvlScheduler&) = delete;
 	AvlScheduler& operator=(const AvlScheduler&) = delete;
 	void insert(const Packet& p) { root_ = insert_node(root_, p); }
+	Packet peek_min() const {
+		if (!root_) throw std::runtime_error("AVL tree is empty");
+		Node* smallest = root_;
+		while (smallest->left) smallest = smallest->left;
+		return smallest->packet;
+	}
 	Packet pop_min() {
 		if (!root_) throw std::runtime_error("AVL tree is empty");
 		Node* smallest = root_; while (smallest->left) smallest = smallest->left;
@@ -239,6 +249,10 @@ public:
 			if (!before(items_[child], items_[parent])) break;
 			swap_items(child, parent); child = parent;
 		}
+	}
+	const Packet& peek_min() const {
+		if (size_ == 0) throw std::runtime_error("Heap is empty");
+		return items_[0];
 	}
 	Packet pop_min() {
 		if (size_ == 0) throw std::runtime_error("Heap is empty");
@@ -355,6 +369,31 @@ void print_summary(const char* name, const Summary& s, int count) {
 		<< ", order_digest=" << s.digest << '\n';
 }
 
+template <typename Scheduler>
+std::uint32_t first_packet_id(const Packet* packets, int count) {
+	Scheduler scheduler;
+	for (int i = 0; i < count; ++i) scheduler.insert(packets[i]);
+	return scheduler.peek_min().id;
+}
+
+bool run_peek_check(const std::string& path) {
+	Packet* packets = new Packet[MAX_PACKETS];
+	int count = 0;
+	if (!load_csv(path, packets, count)) { delete[] packets; return false; }
+	const std::uint32_t list_id = first_packet_id<ListScheduler>(packets, count);
+	const std::uint32_t avl_id = first_packet_id<AvlScheduler>(packets, count);
+	const std::uint32_t heap_id = first_packet_id<HeapScheduler>(packets, count);
+	delete[] packets;
+	std::cout << "Next packet without removal: list=" << list_id
+		<< ", AVL=" << avl_id << ", heap=" << heap_id << '\n';
+	if (list_id != avl_id || list_id != heap_id) {
+		std::cerr << "FAIL: peek results differ.\n";
+		return false;
+	}
+	std::cout << "PASS: peek returned the same next packet in all three structures.\n";
+	return true;
+}
+
 bool same_result(const Summary& a, const Summary& b) {
 	return a.digest == b.digest && a.missed == b.missed && a.finish_ns == b.finish_ns &&
 		a.total_wait_ns == b.total_wait_ns;
@@ -437,14 +476,19 @@ bool run_benchmark_sweep() {
 }
 
 int main() {
-	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes: ";
+	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes, 4 = peek next packet: ";
 	int mode = 0;
-	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3)) {
-		std::cerr << "Choose 1, 2, or 3.\n";
+	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3 && mode != 4)) {
+		std::cerr << "Choose 1, 2, 3, or 4.\n";
 		return 1;
 	}
 	if (mode == 3) return run_benchmark_sweep() ? 0 : 1;
 	std::string path;
+	if (mode == 4) {
+		std::cout << "CSV file path: ";
+		std::getline(std::cin >> std::ws, path);
+		return run_peek_check(path) ? 0 : 1;
+	}
 	if (mode == 1) {
 		int requested_count = 0;
 		std::cout << "Choose dataset size (10000, 25000, 50000, or 100000): ";
