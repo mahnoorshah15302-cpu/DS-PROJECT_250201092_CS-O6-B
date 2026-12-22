@@ -543,6 +543,181 @@ bool run_find_cancel_check(const std::string& path, std::uint32_t target) {
 	return true;
 }
 
+// Reproducible 10,000-operation mixed stress workload. Each operation class
+// occurs exactly 2,000 times, then the operation list is shuffled once.
+constexpr int MIXED_OPERATION_COUNT = 10000;
+constexpr int MIXED_REPEATS = 5;
+enum MixedKind { MIX_INSERT, MIX_POP, MIX_PEEK, MIX_FIND, MIX_CANCEL };
+struct MixedOperation {
+	MixedKind kind;
+	Packet packet;
+	std::uint32_t id;
+};
+struct MixedResult {
+	double setup_ms = 0;
+	double mixed_ms = 0;
+	std::uint64_t digest = 14695981039346656037ULL;
+	int find_hits = 0;
+	int cancel_hits = 0;
+	int final_size = 0;
+};
+
+void digest_value(std::uint64_t& digest, std::uint64_t value) {
+	for (int b = 0; b < 8; ++b) {
+		digest ^= (value >> (8 * b)) & 0xffU;
+		digest *= 1099511628211ULL;
+	}
+}
+
+void make_mixed_operations(const Packet* packets, int packet_count, MixedOperation* ops) {
+	std::uint64_t state = 0x51A7E2026ULL;
+	std::uint64_t latest_arrival = 0;
+	for (int i = 0; i < packet_count; ++i)
+		if (packets[i].arrival_ns > latest_arrival) latest_arrival = packets[i].arrival_ns;
+	int insert_index = 0;
+	for (int i = 0; i < MIXED_OPERATION_COUNT; ++i) {
+		const MixedKind kind = static_cast<MixedKind>(i % 5);
+		ops[i].kind = kind;
+		ops[i].id = packets[random_between(state, 0, packet_count - 1)].id;
+		ops[i].packet = Packet{};
+		if (kind == MIX_INSERT) {
+			const std::uint64_t arrival = latest_arrival +
+				static_cast<std::uint64_t>(++insert_index) * 100;
+			const int priority = static_cast<int>(random_between(state, 0, 7));
+			const std::uint64_t extra = random_between(state, 3000000, 12000000);
+			ops[i].packet = {
+				static_cast<std::uint32_t>(1000001 + insert_index), arrival,
+				static_cast<std::uint32_t>(random_between(state, 64, 1518)), priority,
+				static_cast<std::uint32_t>(random_between(state, 1, 1000)),
+				arrival + extra + static_cast<std::uint64_t>(priority) * 250000
+			};
+		}
+	}
+	for (int i = MIXED_OPERATION_COUNT - 1; i > 0; --i) {
+		const int j = static_cast<int>(random_between(state, 0, static_cast<std::uint64_t>(i)));
+		MixedOperation temp = ops[i]; ops[i] = ops[j]; ops[j] = temp;
+	}
+}
+
+template <typename Scheduler>
+MixedResult run_mixed_once(const Packet* packets, int packet_count, const MixedOperation* ops) {
+	Scheduler scheduler;
+	const auto setup_start = std::chrono::steady_clock::now();
+	for (int i = 0; i < packet_count; ++i) scheduler.insert(packets[i]);
+	const auto mixed_start = std::chrono::steady_clock::now();
+	MixedResult result;
+	for (int i = 0; i < MIXED_OPERATION_COUNT; ++i) {
+		const MixedOperation& op = ops[i];
+		digest_value(result.digest, static_cast<std::uint64_t>(op.kind));
+		switch (op.kind) {
+		case MIX_INSERT:
+			scheduler.insert(op.packet);
+			digest_value(result.digest, op.packet.id);
+			break;
+		case MIX_POP: {
+			const Packet p = scheduler.pop_min();
+			digest_value(result.digest, p.id);
+			break;
+		}
+		case MIX_PEEK: {
+			const Packet& p = scheduler.peek_min();
+			digest_value(result.digest, p.id);
+			break;
+		}
+		case MIX_FIND: {
+			const bool found = scheduler.find_id(op.id);
+			result.find_hits += found ? 1 : 0;
+			digest_value(result.digest, op.id);
+			digest_value(result.digest, found ? 1 : 0);
+			break;
+		}
+		case MIX_CANCEL: {
+			const bool canceled = scheduler.cancel_id(op.id);
+			result.cancel_hits += canceled ? 1 : 0;
+			digest_value(result.digest, op.id);
+			digest_value(result.digest, canceled ? 1 : 0);
+			break;
+		}
+		}
+	}
+	const auto mixed_end = std::chrono::steady_clock::now();
+	result.setup_ms = std::chrono::duration<double, std::milli>(mixed_start - setup_start).count();
+	result.mixed_ms = std::chrono::duration<double, std::milli>(mixed_end - mixed_start).count();
+	result.final_size = scheduler.size();
+	return result;
+}
+
+bool same_mixed_result(const MixedResult& a, const MixedResult& b) {
+	return a.digest == b.digest && a.find_hits == b.find_hits &&
+		a.cancel_hits == b.cancel_hits && a.final_size == b.final_size;
+}
+
+void write_mixed_row(std::ofstream& out, int n, int repeat, const char* name,
+	const MixedResult& r) {
+	out << n << ',' << repeat << ',' << MIXED_OPERATION_COUNT << ',' << name << ','
+		<< r.setup_ms << ',' << r.mixed_ms << ','
+		<< (MIXED_OPERATION_COUNT / (r.mixed_ms / 1000.0)) << ','
+		<< 2000 << ',' << 2000 << ',' << 2000 << ',' << 2000 << ',' << 2000 << ','
+		<< r.find_hits << ',' << r.cancel_hits << ',' << r.final_size << ','
+		<< r.digest << '\n';
+}
+
+bool run_mixed_benchmark() {
+	const std::string path = "packets_10000.csv";
+	Packet* packets = new Packet[MAX_PACKETS];
+	int count = 0;
+	if (!load_csv(path, packets, count)) { delete[] packets; return false; }
+	if (count > MAX_PACKETS - 2000) {
+		std::cerr << "Mixed test needs room for 2,000 inserted packets; use a base CSV <= 98,000 rows.\n";
+		delete[] packets;
+		return false;
+	}
+	MixedOperation* ops = new MixedOperation[MIXED_OPERATION_COUNT];
+	make_mixed_operations(packets, count, ops);
+	std::ofstream output("mixed_benchmark_results.csv");
+	if (!output) {
+		std::cerr << "Could not create mixed_benchmark_results.csv.\n";
+		delete[] ops; delete[] packets; return false;
+	}
+	output << "base_records,repeat,mixed_ops,structure,setup_ms,mixed_ms,ops_per_sec,"
+		"insert_ops,pop_ops,peek_ops,find_ops,cancel_ops,find_hits,cancel_hits,final_size,result_digest\n";
+
+	for (int repeat = 1; repeat <= MIXED_REPEATS; ++repeat) {
+		MixedResult list, avl, heap;
+		if (repeat % 3 == 1) {
+			list = run_mixed_once<ListScheduler>(packets, count, ops);
+			avl = run_mixed_once<AvlScheduler>(packets, count, ops);
+			heap = run_mixed_once<HeapScheduler>(packets, count, ops);
+		}
+		else if (repeat % 3 == 2) {
+			avl = run_mixed_once<AvlScheduler>(packets, count, ops);
+			heap = run_mixed_once<HeapScheduler>(packets, count, ops);
+			list = run_mixed_once<ListScheduler>(packets, count, ops);
+		}
+		else {
+			heap = run_mixed_once<HeapScheduler>(packets, count, ops);
+			list = run_mixed_once<ListScheduler>(packets, count, ops);
+			avl = run_mixed_once<AvlScheduler>(packets, count, ops);
+		}
+		if (!same_mixed_result(list, avl) || !same_mixed_result(list, heap)) {
+			std::cerr << "Mixed-operation results differ at repeat " << repeat << ".\n";
+			delete[] ops; delete[] packets; return false;
+		}
+		write_mixed_row(output, count, repeat, "list", list);
+		write_mixed_row(output, count, repeat, "avl", avl);
+		write_mixed_row(output, count, repeat, "heap", heap);
+		std::cout << "Mixed repeat " << repeat << "/" << MIXED_REPEATS
+			<< " | 10,000 ops (list, AVL, heap) ms: "
+			<< list.mixed_ms << ", " << avl.mixed_ms << ", " << heap.mixed_ms
+			<< " | find hits=" << list.find_hits
+			<< ", cancel hits=" << list.cancel_hits << " | PASS\n";
+	}
+	output.close();
+	delete[] ops; delete[] packets;
+	std::cout << "Saved 15 rows to mixed_benchmark_results.csv.\n";
+	return true;
+}
+
 bool same_result(const Summary& a, const Summary& b) {
 	return a.digest == b.digest && a.missed == b.missed && a.finish_ns == b.finish_ns &&
 		a.total_wait_ns == b.total_wait_ns;
@@ -625,13 +800,14 @@ bool run_benchmark_sweep() {
 }
 
 int main() {
-	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes, 4 = peek, 5 = find/cancel ID: ";
+	std::cout << "Choose: 1 = generate dataset, 2 = run one CSV, 3 = benchmark all sizes, 4 = peek, 5 = find/cancel ID, 6 = 10k mixed benchmark: ";
 	int mode = 0;
-	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3 && mode != 4 && mode != 5)) {
-		std::cerr << "Choose 1, 2, 3, 4, or 5.\n";
+	if (!(std::cin >> mode) || (mode != 1 && mode != 2 && mode != 3 && mode != 4 && mode != 5 && mode != 6)) {
+		std::cerr << "Choose 1, 2, 3, 4, 5, or 6.\n";
 		return 1;
 	}
 	if (mode == 3) return run_benchmark_sweep() ? 0 : 1;
+	if (mode == 6) return run_mixed_benchmark() ? 0 : 1;
 	std::string path;
 	if (mode == 4) {
 		std::cout << "CSV file path: ";
