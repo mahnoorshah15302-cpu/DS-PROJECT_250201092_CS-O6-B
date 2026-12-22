@@ -160,6 +160,9 @@ public:
 		++size_;
 	}
 	int size() const { return size_; }
+	std::uint64_t memory_bytes() const {
+		return static_cast<std::uint64_t>(size_) * sizeof(Node);
+	}
 	bool find_id(std::uint32_t id) const {
 		for (Node* current = head_; current; current = current->next)
 			if (current->packet.id == id) return true;
@@ -269,6 +272,9 @@ public:
 	AvlScheduler& operator=(const AvlScheduler&) = delete;
 	void insert(const Packet& p) { root_ = insert_node(root_, p); ++size_; }
 	int size() const { return size_; }
+	std::uint64_t memory_bytes() const {
+		return static_cast<std::uint64_t>(size_) * sizeof(Node);
+	}
 	bool find_id(std::uint32_t id) const { return find_id_node(root_, id) != nullptr; }
 	bool cancel_id(std::uint32_t id) {
 		Node* found = find_id_node(root_, id);
@@ -341,6 +347,9 @@ public:
 		}
 	}
 	int size() const { return size_; }
+	std::uint64_t memory_bytes() const {
+		return static_cast<std::uint64_t>(MAX_PACKETS) * sizeof(Packet);
+	}
 	bool find_id(std::uint32_t id) const { return find_index(id) >= 0; }
 	bool cancel_id(std::uint32_t id) {
 		const int index = find_index(id);
@@ -421,6 +430,7 @@ struct Summary {
 	std::uint64_t finish_ns = 0;
 	double build_ms = 0;
 	double dispatch_ms = 0;
+	std::uint64_t owned_bytes = 0;
 };
 
 template <typename Scheduler>
@@ -430,6 +440,7 @@ Summary simulate(const Packet* packets, int count) {
 	for (int i = 0; i < count; ++i) scheduler.insert(packets[i]);
 	const auto dispatch_start = std::chrono::steady_clock::now();
 	Summary result;
+	result.owned_bytes = scheduler.memory_bytes();
 	std::uint64_t clock_ns = 0;
 	for (int i = 0; i < count; ++i) {
 		Packet p = scheduler.pop_min();
@@ -460,6 +471,7 @@ void print_summary(const char* name, const Summary& s, int count) {
 		<< ", build_ms=" << s.build_ms
 		<< ", dispatch_ms=" << s.dispatch_ms
 		<< ", total_ms=" << total_ms
+		<< ", owned_bytes=" << s.owned_bytes
 		<< ", insert+dispatch_ops_per_sec=" << ops_per_second
 		<< ", missed=" << s.missed
 		<< ", average_wait_ns=" << static_cast<double>(s.total_wait_ns / count)
@@ -560,6 +572,7 @@ struct MixedResult {
 	int find_hits = 0;
 	int cancel_hits = 0;
 	int final_size = 0;
+	std::uint64_t owned_bytes = 0;
 };
 
 void digest_value(std::uint64_t& digest, std::uint64_t value) {
@@ -606,6 +619,7 @@ MixedResult run_mixed_once(const Packet* packets, int packet_count, const MixedO
 	for (int i = 0; i < packet_count; ++i) scheduler.insert(packets[i]);
 	const auto mixed_start = std::chrono::steady_clock::now();
 	MixedResult result;
+	result.owned_bytes = scheduler.memory_bytes();
 	for (int i = 0; i < MIXED_OPERATION_COUNT; ++i) {
 		const MixedOperation& op = ops[i];
 		digest_value(result.digest, static_cast<std::uint64_t>(op.kind));
@@ -659,7 +673,7 @@ void write_mixed_row(std::ofstream& out, int n, int repeat, const char* name,
 		<< (MIXED_OPERATION_COUNT / (r.mixed_ms / 1000.0)) << ','
 		<< 2000 << ',' << 2000 << ',' << 2000 << ',' << 2000 << ',' << 2000 << ','
 		<< r.find_hits << ',' << r.cancel_hits << ',' << r.final_size << ','
-		<< r.digest << '\n';
+		<< r.owned_bytes << ',' << r.digest << '\n';
 }
 
 bool run_mixed_benchmark() {
@@ -674,13 +688,13 @@ bool run_mixed_benchmark() {
 	}
 	MixedOperation* ops = new MixedOperation[MIXED_OPERATION_COUNT];
 	make_mixed_operations(packets, count, ops);
-	std::ofstream output("mixed_benchmark_results.csv");
+	std::ofstream output("mixed_benchmark_results_memory.csv");
 	if (!output) {
-		std::cerr << "Could not create mixed_benchmark_results.csv.\n";
+		std::cerr << "Could not create mixed_benchmark_results_memory.csv.\n";
 		delete[] ops; delete[] packets; return false;
 	}
 	output << "base_records,repeat,mixed_ops,structure,setup_ms,mixed_ms,ops_per_sec,"
-		"insert_ops,pop_ops,peek_ops,find_ops,cancel_ops,find_hits,cancel_hits,final_size,result_digest\n";
+		"insert_ops,pop_ops,peek_ops,find_ops,cancel_ops,find_hits,cancel_hits,final_size,setup_owned_bytes,result_digest\n";
 
 	for (int repeat = 1; repeat <= MIXED_REPEATS; ++repeat) {
 		MixedResult list, avl, heap;
@@ -714,7 +728,7 @@ bool run_mixed_benchmark() {
 	}
 	output.close();
 	delete[] ops; delete[] packets;
-	std::cout << "Saved 15 rows to mixed_benchmark_results.csv.\n";
+	std::cout << "Saved 15 rows to mixed_benchmark_results_memory.csv.\n";
 	return true;
 }
 
@@ -730,7 +744,7 @@ void write_benchmark_row(std::ofstream& output, int n, int repeat,
 		? (2.0 * n) / (total_ms / 1000.0) : 0;
 	output << n << ',' << repeat << ',' << name << ','
 		<< s.build_ms << ',' << s.dispatch_ms << ',' << total_ms << ','
-		<< ops_per_second << ',' << s.missed << ','
+		<< s.owned_bytes << ',' << ops_per_second << ',' << s.missed << ','
 		<< static_cast<double>(s.total_wait_ns / n) << ','
 		<< s.finish_ns << ',' << s.digest << '\n';
 }
@@ -738,12 +752,12 @@ void write_benchmark_row(std::ofstream& output, int n, int repeat,
 bool run_benchmark_sweep() {
 	const int sizes[] = { 10000, 25000, 50000, 100000 };
 	const int repeats = 5;
-	std::ofstream output("benchmark_results.csv");
+	std::ofstream output("benchmark_results_memory.csv");
 	if (!output) {
-		std::cerr << "Could not create benchmark_results.csv.\n";
+		std::cerr << "Could not create benchmark_results_memory.csv.\n";
 		return false;
 	}
-	output << "records,repeat,structure,build_ms,dispatch_ms,total_ms,ops_per_sec,"
+	output << "records,repeat,structure,build_ms,dispatch_ms,total_ms,owned_bytes,ops_per_sec,"
 		"deadline_misses,average_wait_ns,makespan_ns,order_digest\n";
 
 	Packet* packets = new Packet[MAX_PACKETS];
@@ -795,7 +809,7 @@ bool run_benchmark_sweep() {
 	}
 	delete[] packets;
 	output.close();
-	std::cout << "Saved 60 benchmark rows to benchmark_results.csv.\n";
+	std::cout << "Saved 60 benchmark rows to benchmark_results_memory.csv.\n";
 	return true;
 }
 
